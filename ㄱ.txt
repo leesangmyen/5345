@@ -1,0 +1,385 @@
+//@version=6
+strategy("Phoenix95 Integrated Signal Generator - FULLY FIXED", shorttitle="PHX95-FIXED", overlay=true, 
+         max_bars_back=500, pyramiding=1, default_qty_type=strategy.percent_of_equity, default_qty_value=100)
+
+// =================== 전역 변수 선언 (var로 한 번만 초기화) ===================
+var float alphaScore = 0.0
+var float smartScore = 0.0
+var float liquidityScore = 0.0
+var string marketRegime = "neutral"
+var float priceVolatility = 0.0
+var float momentumIndex = 0.0
+var float supportLevel = 0.0
+var float resistanceLevel = 0.0
+var float pricePosition = 0.0
+var float volumeProfile = 0.0
+var float finalConfidence = 0.0
+var float baseConfidence = 0.0
+var int signalStrength = 0
+var bool finalBuySignal = false
+var int phoenixBuyScore = 0
+
+// 웹훅 관련 변수들
+var string signal_id = ""
+var string chartPattern = ""
+var string phoenixPayload = ""
+var string sellPayload = ""
+
+// 신호 중복 방지 변수들
+var int lastSignalTime = na
+var string lastSignalType = na
+var int currentTime = 0
+var int timeSinceLastSignal = 0
+var int minInterval = 30 * 60000  // 30분 (밀리초 단위)
+
+// 조건 변수들
+var bool condition1 = false
+var bool condition2 = false
+var bool condition3 = false
+var bool condition4 = false
+var bool condition5 = false
+
+// 성능 추적 변수들
+var int phoenixSignals = 0
+var int highQualitySignals = 0
+var float avgConfidence = 0.0
+
+// =================== HF-QUANT V7 상수들 ===================
+RSI_OVERSOLD_NORMAL = 25
+SMART_MONEY_BULL_THRESHOLD = 75
+LIQUIDITY_HIGH_THRESHOLD = 70
+ALPHA_TREND_WEIGHT = 0.30
+ALPHA_MOMENTUM_WEIGHT = 0.25
+ALPHA_VOLUME_WEIGHT = 0.10
+ALPHA_SMART_MONEY_WEIGHT = 0.25
+ALPHA_LIQUIDITY_WEIGHT = 0.10
+volumeThreshold = 2.2
+alphaThreshold = 0.12
+signalStrictness = 4
+
+// HF-QUANT 전용 변수들
+var bool smartBuying = false
+var bool liquidityGap = false
+
+// =================== 기본 지표 계산 (매 바마다 계산) ===================
+sma20 = ta.sma(close, 20)
+sma50 = ta.sma(close, 50)
+sma200 = ta.sma(close, 200)
+rsi14 = ta.rsi(close, 14)
+volume_avg = ta.sma(volume, 20)
+atr14 = ta.atr(14)
+
+// MACD 계산
+[macdLine, macdSignal, macdHist] = ta.macd(close, 12, 26, 9)
+
+// 지지/저항 레벨 계산
+supportLevel_calc = ta.lowest(low, 50)
+resistanceLevel_calc = ta.highest(high, 50)
+
+// =================== Stage 1: HF-QUANT 스타일 신호 생성 ===================
+// 기본 조건들
+trendUp = sma20 > sma50
+momentumCondition = rsi14 > 25 and rsi14 < 75
+volumeCondition = volume > volume_avg * 2.0
+trendCondition = close > sma200
+macdCondition = macdLine > 0 and macdLine > macdSignal
+
+// =================== HF-QUANT V7 지표 계산 ===================
+// Alpha Score (HF-QUANT 방식)
+hfAlpha = 0.0
+if sma20 > sma50
+    hfAlpha += ALPHA_TREND_WEIGHT
+else
+    hfAlpha -= ALPHA_TREND_WEIGHT
+
+if rsi14 < 20
+    hfAlpha += ALPHA_MOMENTUM_WEIGHT
+else if rsi14 > 80
+    hfAlpha -= ALPHA_MOMENTUM_WEIGHT
+
+if volume > volume_avg * volumeThreshold
+    hfAlpha += ALPHA_VOLUME_WEIGHT
+
+alphaScore := hfAlpha
+
+// Smart Money (HF-QUANT 방식)
+buyPressure = close - low
+sellPressure = high - close
+totalPressure = buyPressure + sellPressure
+
+if totalPressure > 0
+    netPressure = (buyPressure - sellPressure) / totalPressure
+    volumeWeight = volume_avg > 0 ? math.min(2.0, volume / volume_avg) : 1.0
+    normalizedScore = math.max(0, math.min(100, (netPressure * volumeWeight + 1.0) / 2.0 * 100))
+    smartScore := normalizedScore
+    smartBuying := normalizedScore > SMART_MONEY_BULL_THRESHOLD
+else
+    smartScore := 50.0
+    smartBuying := false
+
+// Liquidity (HF-QUANT 방식)  
+spread = high - low
+avgSpread = ta.sma(spread, 20)
+spreadRatio = avgSpread > 0 ? spread / avgSpread : 1.0
+volumeRatio = volume_avg > 0 ? volume / volume_avg : 1.0
+
+liquidityGap := spreadRatio > 2.2 and volumeRatio > 2.0
+liquidityScore := math.max(0, math.min(100, (spreadRatio + volumeRatio - 0.5) / 3.5 * 100))
+
+// Market Regime (HF-QUANT 방식)
+marketRegime := sma20 > sma50 and rsi14 > 50 ? "bull" : "bear"
+
+// 나머지는 기본값 유지
+priceVolatility := 0.01
+momentumIndex := 0.0
+supportLevel := supportLevel_calc
+resistanceLevel := resistanceLevel_calc
+pricePosition := 0.5
+volumeProfile := volume_avg != 0 ? volume / volume_avg : 1.0
+
+// =================== 디버깅 코드 추가 ===================
+// HF-QUANT V7 조건들로 완전 교체
+cond1_trend = sma20 > sma50  // crossover 대신 단순 비교
+cond2_rsi = rsi14 < 30  // oversold 조건으로 변경
+cond3_volume = volume > volume_avg * 2.0  // 더 관대하게
+cond4_trend = close > sma200
+cond5_alpha = alphaScore > 0.03
+cond6_smart = smartScore > 0.1
+
+// 차트에 조건 상태 표시
+// plotchar(cond1_trend, "Trend", "1", location.top, color.blue, size=size.small)
+// plotchar(cond2_rsi, "RSI", "2", location.top, color.yellow, size=size.small)
+// plotchar(cond3_volume, "Vol", "3", location.top, color.purple, size=size.small)
+// plotchar(cond4_trend, "Above200", "4", location.top, color.orange, size=size.small)
+// plotchar(cond5_alpha, "Alpha", "5", location.top, color.aqua, size=size.small)
+// plotchar(cond6_smart, "Smart", "6", location.top, color.white, size=size.small)
+// plotchar(basicBuyCondition, "BUY", "B", location.top, color.lime, size=size.large)
+
+// 값들을 테이블에 표시
+// var table debug_table = na
+// if barstate.isfirst
+//     debug_table := table.new(position.bottom_left, 2, 6, bgcolor=color.new(color.black, 80), border_width=1)
+
+// if barstate.islast and not na(debug_table)
+//     table.cell(debug_table, 0, 0, "Condition", text_color=color.white)
+//     table.cell(debug_table, 1, 0, "Status", text_color=color.white)
+    
+//     table.cell(debug_table, 0, 1, "Trend Up", text_color=color.white)
+//     table.cell(debug_table, 1, 1, cond1_trend ? "YES" : "NO", text_color=cond1_trend ? color.lime : color.red)
+    
+//     table.cell(debug_table, 0, 2, "RSI Oversold", text_color=color.white)
+//     table.cell(debug_table, 1, 2, cond2_rsi ? "YES" : "NO", text_color=cond2_rsi ? color.lime : color.red)
+    
+//     table.cell(debug_table, 0, 3, "High Volume", text_color=color.white)
+//     table.cell(debug_table, 1, 3, cond3_volume ? "YES" : "NO", text_color=cond3_volume ? color.lime : color.red)
+    
+//     table.cell(debug_table, 0, 4, "Above SMA200", text_color=color.white)
+//     table.cell(debug_table, 1, 4, cond4_trend ? "YES" : "NO", text_color=cond4_trend ? color.lime : color.red)
+    
+//     table.cell(debug_table, 0, 5, "Basic Buy", text_color=color.white)
+//     table.cell(debug_table, 1, 5, basicBuyCondition ? "YES" : "NO", text_color=basicBuyCondition ? color.lime : color.red)
+
+// =================== 최종 신호 계산 ===================
+// phoenixBuyScore 계산 (누락된 부분)
+phoenixBuyScore := 0
+phoenixBuyScore += alphaScore > 0.05 ? 1 : 0
+phoenixBuyScore += sma20 > sma50 and rsi14 < 40 ? 1 : 0
+phoenixBuyScore += volume > volume_avg * 1.5 ? 1 : 0
+phoenixBuyScore += smartScore > 60 ? 1 : 0
+phoenixBuyScore += liquidityScore > 60 ? 1 : 0
+phoenixBuyScore += close > sma200 ? 1 : 0
+
+// HF-QUANT V7 적응형 임계값 (먼저 정의)
+minBuyScore = marketRegime == "bull" ? signalStrictness - 1 : signalStrictness
+
+// HF-QUANT 최종 신호
+basicBuyCondition = phoenixBuyScore >= minBuyScore and alphaScore > 0
+
+// =================== Stage 3: 조건 평가 및 신호 생성 ===================
+if basicBuyCondition
+    // 조건들 평가
+    condition1 := basicBuyCondition
+    condition2 := macdLine > 0 and macdLine > macdSignal
+    condition3 := alphaScore > 0.02
+    condition4 := smartScore > 0.1
+    condition5 := pricePosition > 0.3 and pricePosition < 0.8
+    
+    // 신호 강도 계산 (1-5점)
+    signalStrength := (condition1 ? 1 : 0) + (condition2 ? 1 : 0) + 
+                     (condition3 ? 1 : 0) + (condition4 ? 1 : 0) + (condition5 ? 1 : 0)
+    
+    // 최종 매수 신호 (5개 중 4개 이상 충족)
+    finalBuySignal := signalStrength >= 4
+    
+    // Phoenix95 신뢰도 계산 (0.5~0.95 범위)
+    baseConfidence := signalStrength / 5.0
+
+    // Phoenix95 신뢰도 계산 (단계별로 분리)
+    volatilityFactor = math.max(0.5, 1.0 - priceVolatility)
+    volumeFactor = math.min(0.1, volumeProfile * 0.05)
+    marketFactor = marketRegime == "bull" ? 0.05 : 0.0
+    finalConfidence := math.max(0.5, math.min(0.95, baseConfidence * volatilityFactor + volumeFactor + marketFactor))
+else
+    // 기본 조건 미충족 시 모든 신호 리셋
+    condition1 := false
+    condition2 := false
+    condition3 := false
+    condition4 := false
+    condition5 := false
+    signalStrength := 0
+    finalBuySignal := false
+    finalConfidence := 0.5
+
+// =================== Stage 4: 웹훅 전송 및 거래 실행 ===================
+if finalBuySignal and barstate.isconfirmed
+    currentTime := time
+    timeSinceLastSignal := na(lastSignalTime) ? minInterval + 1 : currentTime - lastSignalTime
+    
+    // 중복 신호 방지 (30분 간격)
+    if timeSinceLastSignal >= minInterval
+        
+        // 표준 페이로드 생성 (성능 최적화)
+        signal_id := "PS_" + str.tostring(time) + "_" + str.tostring(bar_index % 10000)
+        chartPattern := alphaScore > 0.05 ? "BULLISH_BREAKOUT" : "NORMAL"
+        
+        // 간소화된 웹훅 페이로드 (성능 개선)
+        phoenixPayload := 
+         '{"signal_id":"' + signal_id + '"' +
+         ',"symbol":"' + syminfo.ticker + '"' +
+         ',"action":"buy"' +
+         ',"price":' + str.tostring(close) + 
+         ',"confidence":' + str.tostring(finalConfidence) + 
+         ',"alpha_score":' + str.tostring(alphaScore) + 
+         ',"smart_score":' + str.tostring(smartScore) + 
+         ',"liquidity_score":' + str.tostring(liquidityScore) + 
+         ',"market_regime":"' + marketRegime + '"' +
+         ',"rsi":' + str.tostring(rsi14) + 
+         ',"macd":' + str.tostring(macdLine) + 
+         ',"volume":' + str.tostring(volume) + 
+         ',"volume_profile":' + str.tostring(volumeProfile) + 
+         ',"volatility":' + str.tostring(priceVolatility) + 
+         ',"momentum":' + str.tostring(momentumIndex) + 
+         ',"price_position":' + str.tostring(pricePosition) + 
+         ',"support_level":' + str.tostring(supportLevel) + 
+         ',"resistance_level":' + str.tostring(resistanceLevel) + 
+         ',"timeframe":"' + timeframe.period + '"' +
+         ',"strategy":"PHOENIX95_HEDGE_FUND_V7"' +
+         ',"timestamp":' + str.tostring(time) + 
+         ',"signal_strength":' + str.tostring(signalStrength) + 
+         ',"chart_pattern":"' + chartPattern + '"' +
+         ',"phoenix95_optimized":{' +
+         '"normalized_rsi":' + str.tostring(rsi14 / 100) + 
+         ',"normalized_volume":' + str.tostring(math.min(1.0, volumeProfile / 2.0)) + 
+         ',"normalized_momentum":' + str.tostring((momentumIndex + 0.1) / 0.2) + 
+         ',"signal_quality_score":' + str.tostring(finalConfidence * signalStrength / 5) + 
+         ',"market_condition_score":' + str.tostring(liquidityScore * (1 - priceVolatility)) + 
+         '}}'
+        
+        // 웹훅 전송 및 거래 실행
+        alert(phoenixPayload, alert.freq_once_per_bar)
+        strategy.entry("PHX95_BUY", strategy.long)
+        
+        // 상태 업데이트
+        lastSignalTime := currentTime
+        lastSignalType := "BUY"
+
+// =================== 매도 신호 처리 ===================
+// 배열 인덱스 안전장치 적용
+basicSellCondition = ta.crossunder(sma20, sma50) and (rsi14 > 75 or rsi14 < 25) and bar_index > 1 and not na(volume[1]) and volume > volume[1]
+
+if basicSellCondition and barstate.isconfirmed
+    strategy.close("PHX95_BUY")
+    
+    // 간소화된 매도 페이로드
+    sellPayload := 
+     '{"signal_id":"PS_SELL_' + str.tostring(time) + '"' +
+     ',"symbol":"' + syminfo.ticker + '"' +
+     ',"action":"sell"' +
+     ',"price":' + str.tostring(close) + 
+     ',"strategy":"PHOENIX95_HEDGE_FUND_V7"' +
+     ',"timestamp":' + str.tostring(time) + '}'
+    
+    alert(sellPayload, alert.freq_once_per_bar)
+
+// =================== Phoenix95 성능 추적 ===================
+if finalBuySignal and barstate.isconfirmed
+    phoenixSignals += 1
+    
+if phoenixSignals > 0
+    avgConfidence := math.round((avgConfidence * (phoenixSignals - 1) + finalConfidence) / phoenixSignals, 3)
+    
+    // 고품질 신호 카운트
+    if finalConfidence > 0.8
+        highQualitySignals += 1
+
+// =================== Phoenix95 대시보드 ===================
+var table phoenix_dashboard = na
+
+if barstate.isfirst
+    phoenix_dashboard := table.new(position.top_right, 2, 8, 
+                                  bgcolor=#000000CC, border_width=1)
+
+if barstate.islast and not na(phoenix_dashboard)
+    // 헤더
+    table.cell(phoenix_dashboard, 0, 0, "Phoenix95", text_color=color.white, bgcolor=color.purple, text_size=size.normal)
+    table.cell(phoenix_dashboard, 1, 0, "Fixed System", 
+              text_color=#FFFFFF, bgcolor=#800080, text_size=size.normal)
+    
+    // 현재 상태
+    currentStatus = finalBuySignal ? "BUY" : "MONITOR"
+    table.cell(phoenix_dashboard, 0, 1, "Signal Status", text_color=color.white)
+    table.cell(phoenix_dashboard, 1, 1, currentStatus, 
+              text_color=finalBuySignal ? #00FF00 : #808080)
+    
+    // 신호 강도
+    table.cell(phoenix_dashboard, 0, 2, "Signal Strength", text_color=color.white)
+    table.cell(phoenix_dashboard, 1, 2, str.tostring(signalStrength) + "/5", 
+              text_color=signalStrength >= 4 ? #00FF00 : #FFA500)
+    
+    // 신뢰도
+    table.cell(phoenix_dashboard, 0, 3, "Confidence", text_color=color.white)
+    table.cell(phoenix_dashboard, 1, 3, str.tostring(math.round(finalConfidence * 100, 1)) + "%", 
+              text_color=finalConfidence > 0.8 ? #00FF00 : #FFFF00)
+    
+    // 알파 점수
+    table.cell(phoenix_dashboard, 0, 4, "Alpha Score", text_color=color.white)
+    table.cell(phoenix_dashboard, 1, 4, str.tostring(math.round(alphaScore * 100, 2)) + "%", 
+              text_color=alphaScore > 0.02 ? #00FF00 : #808080)
+    
+    // 시장 상태
+    table.cell(phoenix_dashboard, 0, 5, "Market Regime", text_color=color.white)
+    table.cell(phoenix_dashboard, 1, 5, marketRegime, 
+              text_color=marketRegime == "bull" ? #00FF00 : #FF0000)
+
+    // 매수 점수 추가
+table.cell(phoenix_dashboard, 0, 6, "Buy Score", text_color=color.white)
+table.cell(phoenix_dashboard, 1, 6, str.tostring(phoenixBuyScore) + "/6", 
+          text_color=phoenixBuyScore >= minBuyScore ? color.lime : color.orange)
+    
+    // 품질률
+// 값 계산
+qualityRateDisplay = phoenixSignals > 0 ? math.round(highQualitySignals / phoenixSignals * 100, 1) : 0
+
+// 대시보드 셀 (두 줄로 분리)
+table.cell(phoenix_dashboard, 0, 7, "Quality Rate", text_color=color.white)
+table.cell(phoenix_dashboard, 1, 7, str.tostring(qualityRateDisplay) + "%", text_color=qualityRateDisplay > 70 ? color.lime : color.orange)
+
+// =================== 차트 시각화 ===================
+// 신호 표시
+plotshape(finalBuySignal, title="Phoenix95 Buy Signal", location=location.belowbar, 
+          style=shape.triangleup, size=size.small, color=color.lime)
+plotshape(basicSellCondition, title="Phoenix95 Sell Signal", location=location.abovebar, 
+          style=shape.triangledown, size=size.small, color=color.red)
+
+// 이동평균선 표시
+plot(sma20, "SMA 20", color=color.blue, linewidth=1)
+plot(sma50, "SMA 50", color=color.orange, linewidth=1)
+plot(sma200, "SMA 200", color=color.red, linewidth=2)
+
+// =================== 디버그 정보 (선택사항) ===================
+// 개발/테스트 시에만 활성화
+// plotchar(condition1, "C1", "1", location.top)
+// plotchar(condition2, "C2", "2", location.top)
+// plotchar(condition3, "C3", "3", location.top)
+// plotchar(condition4, "C4", "4", location.top)
+// plotchar(condition5, "C5", "5", location.top)
